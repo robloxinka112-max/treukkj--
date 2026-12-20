@@ -1,0 +1,74 @@
+name: Build BestClient + UnderHead (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - underhead-bestclient.patch
+      - .github/workflows/build-bestclient-windows.yml
+
+env:
+  CARGO_HTTP_MULTIPLEXING: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # keep line endings as in the repository, otherwise the patch will not apply
+      - name: Disable CRLF conversion
+        run: git config --global core.autocrlf false
+
+      - name: Checkout this repository (patch)
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Checkout BestClient (pinned version)
+        uses: actions/checkout@v4
+        with:
+          repository: BestProjectTeam/BestClient
+          ref: 20fea43204216dc0f783fdb4d5d1cce4caeaa15d
+          path: bc
+          submodules: recursive
+
+      - name: Apply UnderHead patch
+        shell: bash
+        working-directory: bc
+        run: git apply --ignore-whitespace --verbose ../mod/underhead-bestclient.patch
+
+      - name: Configure
+        shell: bash
+        working-directory: bc
+        run: |
+          mkdir release
+          cd release
+          cmake -A x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTOOLS=OFF -DDOWNLOAD_GTEST=OFF -DVULKAN=OFF \
+            -DAUTOUPDATE=OFF -DINFORM_UPDATE=OFF \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=. \
+            ..
+
+      - name: Build
+        shell: bash
+        working-directory: bc/release
+        run: cmake --build . --config Release --parallel
+
+      - name: Collect files
+        shell: bash
+        run: |
+          OUT=dist/BestClient-UnderHead
+          mkdir -p "$OUT"
+          cp bc/release/DDNet.exe "$OUT"/
+          cp bc/release/DDNet-Server.exe "$OUT"/ || true
+          cp bc/release/*.dll "$OUT"/
+          cp -r bc/data "$OUT"/data
+          cp bc/storage.cfg "$OUT"/
+          ls -la "$OUT"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: BestClient-UnderHead-Windows
+          path: dist/BestClient-UnderHead
+          if-no-files-found: error
