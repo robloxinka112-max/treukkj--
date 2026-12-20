@@ -1,0 +1,184 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2e4960951..fd7c733a5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2687,6 +2687,8 @@ if(CLIENT)
+     components/freezebars.h
+     components/ghost.cpp
+     components/ghost.h
++    components/underhead.cpp
++    components/underhead.h
+     components/hud.cpp
+     components/hud.h
+     components/important_alert.cpp
+diff --git a/src/game/client/components/controls.cpp b/src/game/client/components/controls.cpp
+index fdefe64ef..ff0f7bc76 100644
+--- a/src/game/client/components/controls.cpp
++++ b/src/game/client/components/controls.cpp
+@@ -315,6 +315,8 @@ int CControls::SnapInput(int *pData)
+ 		if(!m_aInputDirectionLeft[g_Config.m_ClDummy] && m_aInputDirectionRight[g_Config.m_ClDummy])
+ 			m_aInputData[g_Config.m_ClDummy].m_Direction = 1;
+ 
++		GameClient()->m_UnderHead.ModifyInput(&m_aInputData[g_Config.m_ClDummy]);
++
+ 		// dummy copy moves
+ 		if(g_Config.m_ClDummyCopyMoves)
+ 		{
+diff --git a/src/game/client/components/underhead.cpp b/src/game/client/components/underhead.cpp
+new file mode 100644
+index 000000000..070747f45
+--- /dev/null
++++ b/src/game/client/components/underhead.cpp
+@@ -0,0 +1,91 @@
++#include "underhead.h"
++
++#include <base/math.h>
++#include <base/vmath.h>
++
++#include <engine/shared/config.h>
++
++#include <game/client/gameclient.h>
++
++#include <algorithm>
++#include <cmath>
++
++void CUnderHead::ConUnderHead(IConsole::IResult *pResult, void *pUserData)
++{
++	((CUnderHead *)pUserData)->m_Active = pResult->GetInteger(0) != 0;
++}
++
++void CUnderHead::OnConsoleInit()
++{
++	Console()->Register("+underhead", "", CFGFLAG_CLIENT, ConUnderHead, this,
++		"Auto-position under the nearest falling tee");
++}
++
++void CUnderHead::ModifyInput(CNetObj_PlayerInput *pInput)
++{
++	if(!m_Active)
++		return;
++
++	const int Me = GameClient()->m_Snap.m_LocalClientId;
++	if(Me < 0 || !GameClient()->m_Snap.m_aCharacters[Me].m_Active)
++		return;
++
++	const CCharacterCore &My = GameClient()->m_aClients[Me].m_Predicted;
++
++	// 1. Pick target: a tee above us, close horizontally
++	const CCharacterCore *pTarget = nullptr;
++	float BestScore = 1e9f;
++	for(int i = 0; i < MAX_CLIENTS; i++)
++	{
++		if(i == Me || !GameClient()->m_Snap.m_aCharacters[i].m_Active)
++			continue;
++		const CCharacterCore &T = GameClient()->m_aClients[i].m_Predicted;
++
++		const float Dy = My.m_Pos.y - T.m_Pos.y; // > 0: target is above us
++		const float Dx = absolute(T.m_Pos.x - My.m_Pos.x);
++		if(Dy < 10.0f || Dy > 600.0f || Dx > 400.0f)
++			continue;
++
++		const float Score = Dx + Dy * 0.5f;
++		if(Score < BestScore)
++		{
++			BestScore = Score;
++			pTarget = &T;
++		}
++	}
++	if(!pTarget)
++		return;
++
++	// 2. Ticks until the target falls to "on top of our head" level
++	const float Gravity = My.m_Tuning.m_Gravity;
++	const float AirFriction = My.m_Tuning.m_AirFriction;
++	const float HeadOffset = 56.0f; // vertical distance between tee centers when stacked
++	const float Gap = My.m_Pos.y - pTarget->m_Pos.y - HeadOffset;
++
++	float t = 0.0f;
++	if(Gap > 0.0f && Gravity > 0.0f)
++	{
++		const float Vy = pTarget->m_Vel.y;
++		t = (-Vy + std::sqrt(Vy * Vy + 2.0f * Gravity * Gap)) / Gravity;
++	}
++	t = std::clamp(t, 1.0f, 60.0f);
++
++	// 3. Predicted X of the target (air friction applied every tick)
++	float TravelX = pTarget->m_Vel.x * t;
++	if(AirFriction > 0.0f && AirFriction < 1.0f)
++		TravelX = pTarget->m_Vel.x * (1.0f - std::pow(AirFriction, t)) / (1.0f - AirFriction);
++	const float PredX = pTarget->m_Pos.x + TravelX;
++
++	// 4. Velocity we need to be at PredX at time t
++	const float WantedVel = std::clamp((PredX - My.m_Pos.x) / t, -10.0f, 10.0f);
++
++	// 5. Steer toward the wanted velocity
++	const float Err = WantedVel - My.m_Vel.x;
++	const float Deadzone = 0.8f;
++	if(Err > Deadzone)
++		pInput->m_Direction = 1;
++	else if(Err < -Deadzone)
++		pInput->m_Direction = -1;
++	else
++		pInput->m_Direction = 0;
++}
+diff --git a/src/game/client/components/underhead.h b/src/game/client/components/underhead.h
+new file mode 100644
+index 000000000..bb23b4887
+--- /dev/null
++++ b/src/game/client/components/underhead.h
+@@ -0,0 +1,23 @@
++#ifndef GAME_CLIENT_COMPONENTS_UNDERHEAD_H
++#define GAME_CLIENT_COMPONENTS_UNDERHEAD_H
++
++#include <engine/console.h>
++
++#include <game/client/component.h>
++
++#include <generated/protocol.h>
++
++// Hold the bound key (bind rshift +underhead) to automatically
++// steer under the nearest tee that is above you.
++class CUnderHead : public CComponent
++{
++	bool m_Active = false;
++	static void ConUnderHead(IConsole::IResult *pResult, void *pUserData);
++
++public:
++	int Sizeof() const override { return sizeof(*this); }
++	void OnConsoleInit() override;
++	void ModifyInput(CNetObj_PlayerInput *pInput);
++};
++
++#endif
+diff --git a/src/game/client/gameclient.cpp b/src/game/client/gameclient.cpp
+index 368e25d24..262466b2f 100644
+--- a/src/game/client/gameclient.cpp
++++ b/src/game/client/gameclient.cpp
+@@ -128,6 +128,7 @@ void CGameClient::OnConsoleInit()
+ 					      &m_Binds,
+ 					      &m_Binds.m_SpecialBinds,
+ 					      &m_Controls,
++					      &m_UnderHead,
+ 					      &m_Camera,
+ 					      &m_MultiView,
+ 					      &m_Sounds,
+diff --git a/src/game/client/gameclient.h b/src/game/client/gameclient.h
+index 2c9bf04c6..572da4f61 100644
+--- a/src/game/client/gameclient.h
++++ b/src/game/client/gameclient.h
+@@ -44,6 +44,7 @@
+ #include "components/flow.h"
+ #include "components/freezebars.h"
+ #include "components/ghost.h"
++#include "components/underhead.h"
+ #include "components/hud.h"
+ #include "components/important_alert.h"
+ #include "components/infomessages.h"
+@@ -170,6 +171,7 @@ public:
+ 	CImportantAlert m_ImportantAlert;
+ 	CDebugHud m_DebugHud;
+ 	CControls m_Controls;
++	CUnderHead m_UnderHead;
+ 	CEffects m_Effects;
+ 	CScoreboard m_Scoreboard;
+ 	CStatboard m_Statboard;
