@@ -1,29 +1,365 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 20f7fef..82b5726 100644
+index 20f7fef..a3d2cad 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -3187,6 +3187,8 @@ if(CLIENT)
+@@ -3187,6 +3187,10 @@ if(CLIENT)
      components/freezebars.h
      components/ghost.cpp
      components/ghost.h
++    components/avoid.cpp
++    components/avoid.h
 +    components/underhead.cpp
 +    components/underhead.h
      components/hud.cpp
      components/hud.h
      components/hud_layout.cpp
+diff --git a/src/engine/shared/config_variables_bestclient.h b/src/engine/shared/config_variables_bestclient.h
+index ee385f2..b9d70d2 100644
+--- a/src/engine/shared/config_variables_bestclient.h
++++ b/src/engine/shared/config_variables_bestclient.h
+@@ -17,6 +17,13 @@ MACRO_CONFIG_INT(BcFrozenSkinDarken, bc_frozen_skin_darken, 0, 0, 70, CFGFLAG_CL
+ 
+ // SettingsTabs
+ MACRO_CONFIG_INT(BcBestClientSettingsTabs, bc_bestclient_settings_tabs, 0, 0, 65536, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Bit flags to disable BestClient settings tabs") // bestclient
++MACRO_CONFIG_INT(BcAvoid, bc_avoid, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: automatically dodge freeze and death tiles") // bestclient
++MACRO_CONFIG_INT(BcAvoidFreeze, bc_avoid_freeze, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: dodge freeze tiles") // bestclient
++MACRO_CONFIG_INT(BcAvoidDeath, bc_avoid_death, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: dodge kill tiles and falling out of the map") // bestclient
++MACRO_CONFIG_INT(BcAvoidHook, bc_avoid_hook, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: allowed to hook to save you") // bestclient
++MACRO_CONFIG_INT(BcAvoidMove, bc_avoid_move, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: allowed to change direction and jump") // bestclient
++MACRO_CONFIG_INT(BcAvoidHorizon, bc_avoid_horizon, 30, 10, 60, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: how many ticks ahead to look") // bestclient
++MACRO_CONFIG_INT(BcAvoidMessage, bc_avoid_message, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Avoid: print a message when toggled") // bestclient
+ 
+ // Chat QoL
+ MACRO_CONFIG_INT(BcSilentTyping, bc_silent_typing, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hide PLAYERFLAG_CHATTING from others while typing")
+diff --git a/src/game/client/components/avoid.cpp b/src/game/client/components/avoid.cpp
+new file mode 100644
+index 0000000..697210c
+--- /dev/null
++++ b/src/game/client/components/avoid.cpp
+@@ -0,0 +1,162 @@
++#include "avoid.h"
++
++#include <base/math.h>
++#include <base/vmath.h>
++
++#include <engine/shared/config.h>
++
++#include <game/client/gameclient.h>
++#include <game/mapitems.h>
++
++#include <algorithm>
++#include <cmath>
++
++bool CAvoid::Danger(vec2 Pos)
++{
++	CCollision *pCol = GameClient()->Collision();
++
++	// the server checks the center and four points around it
++	const float R = CCharacterCore::PhysicalSize() / 3.0f;
++	const vec2 aOffsets[5] = {vec2(0.0f, 0.0f), vec2(R, R), vec2(-R, R), vec2(R, -R), vec2(-R, -R)};
++	for(const vec2 &Off : aOffsets)
++	{
++		const int Index = pCol->GetPureMapIndex(Pos + Off);
++		const int Game = pCol->GetTileIndex(Index);
++		const int Front = pCol->GetFrontTileIndex(Index);
++		if(g_Config.m_BcAvoidFreeze && (Game == TILE_FREEZE || Front == TILE_FREEZE || Game == TILE_DFREEZE || Front == TILE_DFREEZE))
++			return true;
++		if(g_Config.m_BcAvoidDeath && (Game == TILE_DEATH || Front == TILE_DEATH))
++			return true;
++	}
++	// falling out of the map
++	if(g_Config.m_BcAvoidDeath && Pos.y > pCol->GetHeight() * 32.0f + 150.0f)
++		return true;
++	return false;
++}
++
++int CAvoid::Simulate(const CCharacterCore &Start, const CNetObj_PlayerInput &Input, int Horizon)
++{
++	CCharacterCore Sim = Start;
++	Sim.SetCoreWorld(&m_SimWorld, GameClient()->Collision(), nullptr);
++	Sim.m_Id = -1;
++
++	for(int t = 1; t <= Horizon; t++)
++	{
++		Sim.m_Input = Input;
++		Sim.Tick(true);
++		Sim.Move();
++		Sim.Quantize();
++		if(Danger(Sim.m_Pos))
++			return t;
++	}
++	return 0;
++}
++
++void CAvoid::OnRender()
++{
++	if(m_LastEnabled == -1)
++	{
++		m_LastEnabled = g_Config.m_BcAvoid;
++		return;
++	}
++	if(m_LastEnabled != g_Config.m_BcAvoid)
++	{
++		m_LastEnabled = g_Config.m_BcAvoid;
++		if(g_Config.m_BcAvoidMessage)
++			GameClient()->Echo(g_Config.m_BcAvoid ? "Avoid: ON" : "Avoid: OFF");
++	}
++}
++
++void CAvoid::ModifyInput(CNetObj_PlayerInput *pInput)
++{
++	if(!g_Config.m_BcAvoid || !(g_Config.m_BcAvoidFreeze || g_Config.m_BcAvoidDeath))
++		return;
++
++	const int Me = GameClient()->m_Snap.m_LocalClientId;
++	if(Me < 0 || !GameClient()->m_Snap.m_aCharacters[Me].m_Active)
++		return;
++
++	// already frozen or already standing in a danger tile: nothing we can do
++	if(GameClient()->m_aClients[Me].m_FreezeEnd != 0)
++		return;
++	const CCharacterCore &My = GameClient()->m_aClients[Me].m_Predicted;
++	if(Danger(My.m_Pos))
++		return;
++
++	const int Horizon = std::clamp(g_Config.m_BcAvoidHorizon, 5, 80);
++
++	// 1. Is what the player is doing fine?
++	const int BaseTick = Simulate(My, *pInput, Horizon);
++	if(BaseTick == 0)
++		return;
++
++	CNetObj_PlayerInput Best = *pInput;
++	int BestTick = BaseTick;
++	const CNetObj_PlayerInput User = *pInput;
++
++	// returns true (and applies the input) if it is safe for the whole horizon
++	const auto Try = [&](const CNetObj_PlayerInput &In) {
++		const int Tick = Simulate(My, In, Horizon);
++		if(Tick == 0)
++		{
++			*pInput = In;
++			return true;
++		}
++		if(Tick > BestTick)
++		{
++			BestTick = Tick;
++			Best = In;
++		}
++		return false;
++	};
++
++	// 2. Change direction / jump
++	if(g_Config.m_BcAvoidMove)
++	{
++		const int aDirs[4] = {User.m_Direction, 0, -1, 1};
++		const int aJumps[2] = {User.m_Jump, 1};
++		for(const int Dir : aDirs)
++		{
++			for(const int Jump : aJumps)
++			{
++				if(Dir == User.m_Direction && Jump == User.m_Jump)
++					continue;
++				CNetObj_PlayerInput In = User;
++				In.m_Direction = Dir;
++				In.m_Jump = Jump;
++				if(Try(In))
++					return;
++			}
++		}
++	}
++
++	// 3. Hook somewhere (tries 16 directions, starting with straight up)
++	if(g_Config.m_BcAvoidHook)
++	{
++		const int aDirs[4] = {0, User.m_Direction, -1, 1};
++		for(int n = 0; n < 16; n++)
++		{
++			const int Step = n == 0 ? 0 : (n % 2 == 1 ? (n + 1) / 2 : -(n / 2));
++			const float Angle = -pi / 2.0f + (float)Step * (2.0f * pi / 16.0f);
++			for(int d = 0; d < 4; d++)
++			{
++				bool Seen = false;
++				for(int e = 0; e < d; e++)
++					Seen = Seen || aDirs[e] == aDirs[d];
++				if(Seen)
++					continue;
++				CNetObj_PlayerInput In = User;
++				In.m_Direction = aDirs[d];
++				In.m_Hook = 1;
++				In.m_TargetX = round_to_int(std::cos(Angle) * 400.0f);
++				In.m_TargetY = round_to_int(std::sin(Angle) * 400.0f);
++				if(Try(In))
++					return;
++			}
++		}
++	}
++
++	// 4. Nothing is completely safe: at least delay the contact as long as possible
++	if(BestTick > BaseTick)
++		*pInput = Best;
++}
+diff --git a/src/game/client/components/avoid.h b/src/game/client/components/avoid.h
+new file mode 100644
+index 0000000..a82e3f1
+--- /dev/null
++++ b/src/game/client/components/avoid.h
+@@ -0,0 +1,27 @@
++#ifndef GAME_CLIENT_COMPONENTS_AVOID_H
++#define GAME_CLIENT_COMPONENTS_AVOID_H
++
++#include <game/client/component.h>
++#include <game/gamecore.h>
++
++#include <generated/protocol.h>
++
++// "Avoid": predicts where the local tee is going and, if it would touch a
++// freeze / death tile soon, changes the input (direction, jump, hook) so it doesn't.
++class CAvoid : public CComponent
++{
++	// empty world: the simulation never touches real players
++	CWorldCore m_SimWorld;
++	int m_LastEnabled = -1;
++
++	bool Danger(vec2 Pos);
++	// returns 0 if safe for the whole horizon, otherwise the tick of the first contact
++	int Simulate(const CCharacterCore &Start, const CNetObj_PlayerInput &Input, int Horizon);
++
++public:
++	int Sizeof() const override { return sizeof(*this); }
++	void OnRender() override;
++	void ModifyInput(CNetObj_PlayerInput *pInput);
++};
++
++#endif
+diff --git a/src/game/client/components/bestclient/menus_bestclient.cpp b/src/game/client/components/bestclient/menus_bestclient.cpp
+index a657029..29c7209 100644
+--- a/src/game/client/components/bestclient/menus_bestclient.cpp
++++ b/src/game/client/components/bestclient/menus_bestclient.cpp
+@@ -56,6 +56,7 @@ enum
+ 	BESTCLIENT_TAB_OTHERS,
+ 	BESTCLIENT_TAB_CONFIGS,
+ 	BESTCLIENT_TAB_INFO,
++	BESTCLIENT_TAB_AVOID, // appended last so saved hidden-tab flags keep their meaning
+ 	NUM_BESTCLIENT_TABS,
+ };
+ 
+@@ -739,10 +740,12 @@ void CMenus::RenderSettingsBestClient(CUIRect MainView)
+ 		BcLocalize("Others"),
+ 		BcLocalize("Configs"),
+ 		BcLocalize("Info"),
++		BcLocalize("Avoid"),
+ 	};
+ 	const int aTabOrder[NUM_BESTCLIENT_TABS] = {
+ 		BESTCLIENT_TAB_VISUALS,
+ 		BESTCLIENT_TAB_GAMEPLAY,
++		BESTCLIENT_TAB_AVOID,
+ 		BESTCLIENT_TAB_OTHERS,
+ 		BESTCLIENT_TAB_CONFIGS,
+ 		BESTCLIENT_TAB_INFO,
+@@ -820,6 +823,8 @@ void CMenus::RenderSettingsBestClient(CUIRect MainView)
+ 			RenderSettingsBestClientVisuals(Content);
+ 		else if(Tab == BESTCLIENT_TAB_GAMEPLAY)
+ 			RenderSettingsBestClientGameplay(Content);
++		else if(Tab == BESTCLIENT_TAB_AVOID)
++			RenderSettingsBestClientAvoid(Content);
+ 		else if(Tab == BESTCLIENT_TAB_OTHERS)
+ 			RenderSettingsBestClientOthers(Content);
+ 		else if(Tab == BESTCLIENT_TAB_CONFIGS)
+@@ -5353,10 +5358,12 @@ void CMenus::RenderSettingsBestClientInfo(CUIRect MainView)
+ 		BcLocalize("Others"),
+ 		BcLocalize("Configs"),
+ 		BcLocalize("Info"),
++		BcLocalize("Avoid"),
+ 	};
+ 	const int aTabOrder[NUM_BESTCLIENT_TABS] = {
+ 		BESTCLIENT_TAB_VISUALS,
+ 		BESTCLIENT_TAB_GAMEPLAY,
++		BESTCLIENT_TAB_AVOID,
+ 		BESTCLIENT_TAB_OTHERS,
+ 		BESTCLIENT_TAB_CONFIGS,
+ 		BESTCLIENT_TAB_INFO,
+@@ -7405,3 +7412,54 @@ void CMenus::RenderTraining(CUIRect MainView)
+ 		}
+ 	}
+ }
++
++// bestclient: Avoid settings tab
++void CMenus::RenderSettingsBestClientAvoid(CUIRect MainView)
++{
++	const float LineSize = 20.0f;
++	const float MarginSmall = 5.0f;
++	const float HeadlineFontSize = 20.0f;
++	const float FontSize = 12.0f;
++
++	MainView.VSplitRight(5.0f, &MainView, nullptr);
++	MainView.VSplitLeft(5.0f, nullptr, &MainView);
++
++	CUIRect Label, Button;
++	MainView.HSplitTop(30.0f, &Label, &MainView);
++	Ui()->DoLabel(&Label, BcLocalize("Avoid"), HeadlineFontSize, TEXTALIGN_ML);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++
++	MainView.HSplitTop(LineSize, &Label, &MainView);
++	static CButtonContainer s_AvoidBindReader;
++	static CButtonContainer s_AvoidBindClear;
++	DoLine_KeyReader(Label, s_AvoidBindReader, s_AvoidBindClear, BcLocalize("Avoid on/off key"), "toggle bc_avoid 0 1");
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++
++	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_BcAvoid, BcLocalize("Enable Avoid"), &g_Config.m_BcAvoid, &MainView, LineSize);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_BcAvoidFreeze, BcLocalize("Avoid freeze"), &g_Config.m_BcAvoidFreeze, &MainView, LineSize);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_BcAvoidDeath, BcLocalize("Avoid kill tiles and falling out of the map"), &g_Config.m_BcAvoidDeath, &MainView, LineSize);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_BcAvoidHook, BcLocalize("Allow auto hook"), &g_Config.m_BcAvoidHook, &MainView, LineSize);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_BcAvoidMove, BcLocalize("Allow changing direction and jump"), &g_Config.m_BcAvoidMove, &MainView, LineSize);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_BcAvoidMessage, BcLocalize("Show a message when toggled"), &g_Config.m_BcAvoidMessage, &MainView, LineSize);
++	MainView.HSplitTop(MarginSmall, nullptr, &MainView);
++
++	MainView.HSplitTop(LineSize, &Button, &MainView);
++	Ui()->DoScrollbarOption(&g_Config.m_BcAvoidHorizon, &g_Config.m_BcAvoidHorizon, &Button, BcLocalize("Look-ahead"), 10, 60, &CUi::ms_LinearScrollbarScale, CUi::SCROLLBAR_OPTION_DELAYUPDATE, " ticks");
++	MainView.HSplitTop(MarginSmall * 2.0f, nullptr, &MainView);
++
++	const char *apHelp[] = {
++		BcLocalize("Looks a few ticks ahead. If you are about to touch freeze,"),
++		BcLocalize("it changes direction, jumps or hooks so that you don't."),
++		BcLocalize("Speedups, teleporters and other players are not predicted."),
++	};
++	for(const char *pLine : apHelp)
++	{
++		MainView.HSplitTop(FontSize + 4.0f, &Label, &MainView);
++		Ui()->DoLabel(&Label, pLine, FontSize, TEXTALIGN_ML);
++	}
++}
 diff --git a/src/game/client/components/controls.cpp b/src/game/client/components/controls.cpp
-index a9a04ae..91f20d4 100644
+index a9a04ae..6426e12 100644
 --- a/src/game/client/components/controls.cpp
 +++ b/src/game/client/components/controls.cpp
-@@ -481,6 +481,8 @@ int CControls::SnapInput(int *pData)
+@@ -481,6 +481,9 @@ int CControls::SnapInput(int *pData)
  		ApplyInputDebounce(g_Config.m_ClDummy, m_aInputData[g_Config.m_ClDummy]);
  		// bestclient
  
 +		GameClient()->m_UnderHead.ModifyInput(&m_aInputData[g_Config.m_ClDummy]);
++		GameClient()->m_Avoid.ModifyInput(&m_aInputData[g_Config.m_ClDummy]);
 +
  		// dummy copy moves
  		if(g_Config.m_ClDummyCopyMoves)
  		{
+diff --git a/src/game/client/components/menus.h b/src/game/client/components/menus.h
+index 8a0e6ac..e6de4ee 100644
+--- a/src/game/client/components/menus.h
++++ b/src/game/client/components/menus.h
+@@ -1024,6 +1024,7 @@ private:
+ 	void RenderAnimatedSkinSettings(CUIRect View); // bestclient
+ 	void RenderSettingsBestClientGameplay(CUIRect MainView);
+ 	void RenderSettingsBestClientOthers(CUIRect MainView);
++	void RenderSettingsBestClientAvoid(CUIRect MainView); // bestclient
+ 	// bestclient
+ 	void RenderSettingsBestClientFun(CUIRect MainView);
+ 	// bestclient
 diff --git a/src/game/client/components/underhead.cpp b/src/game/client/components/underhead.cpp
 new file mode 100644
 index 0000000..eae7507
@@ -191,34 +527,37 @@ index 0000000..bb23b48
 +
 +#endif
 diff --git a/src/game/client/gameclient.cpp b/src/game/client/gameclient.cpp
-index 59c84f6..a58e9de 100644
+index 59c84f6..bb5d14b 100644
 --- a/src/game/client/gameclient.cpp
 +++ b/src/game/client/gameclient.cpp
-@@ -135,6 +135,7 @@ void CGameClient::OnConsoleInit()
+@@ -135,6 +135,8 @@ void CGameClient::OnConsoleInit()
  					      &m_Binds,
  					      &m_Binds.m_SpecialBinds,
  					      &m_Controls,
 +					      &m_UnderHead,
++					      &m_Avoid,
  					      &m_Camera,
  					      &m_Sounds,
  					      &m_Voting,
 diff --git a/src/game/client/gameclient.h b/src/game/client/gameclient.h
-index 95682e5..6a6ae59 100644
+index 95682e5..b1070e7 100644
 --- a/src/game/client/gameclient.h
 +++ b/src/game/client/gameclient.h
-@@ -90,6 +90,7 @@
+@@ -90,6 +90,8 @@
  #include "components/flow.h"
  #include "components/freezebars.h"
  #include "components/ghost.h"
++#include "components/avoid.h"
 +#include "components/underhead.h"
  #include "components/hud.h"
  #include "components/important_alert.h"
  #include "components/infomessages.h"
-@@ -300,6 +301,7 @@ public:
+@@ -300,6 +302,8 @@ public:
  	CImportantAlert m_ImportantAlert;
  	CDebugHud m_DebugHud;
  	CControls m_Controls;
 +	CUnderHead m_UnderHead;
++	CAvoid m_Avoid;
  	CEffects m_Effects;
  	CScoreboard m_Scoreboard;
  	CStatboard m_Statboard;
