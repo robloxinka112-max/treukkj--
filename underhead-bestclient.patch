@@ -26,10 +26,10 @@ index a9a04ae..91f20d4 100644
  		{
 diff --git a/src/game/client/components/underhead.cpp b/src/game/client/components/underhead.cpp
 new file mode 100644
-index 0000000..070747f
+index 0000000..eae7507
 --- /dev/null
 +++ b/src/game/client/components/underhead.cpp
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,131 @@
 +#include "underhead.h"
 +
 +#include <base/math.h>
@@ -50,7 +50,20 @@ index 0000000..070747f
 +void CUnderHead::OnConsoleInit()
 +{
 +	Console()->Register("+underhead", "", CFGFLAG_CLIENT, ConUnderHead, this,
-+		"Auto-position under the nearest falling tee");
++		"Auto-position under a falling tee, or hop onto the head of a nearby tee");
++}
++
++// Press left/right so that our horizontal speed approaches WantedVel
++static void SteerX(CNetObj_PlayerInput *pInput, float WantedVel, float CurVel)
++{
++	const float Err = WantedVel - CurVel;
++	const float Deadzone = 0.8f;
++	if(Err > Deadzone)
++		pInput->m_Direction = 1;
++	else if(Err < -Deadzone)
++		pInput->m_Direction = -1;
++	else
++		pInput->m_Direction = 0;
 +}
 +
 +void CUnderHead::ModifyInput(CNetObj_PlayerInput *pInput)
@@ -64,9 +77,16 @@ index 0000000..070747f
 +
 +	const CCharacterCore &My = GameClient()->m_aClients[Me].m_Predicted;
 +
-+	// 1. Pick target: a tee above us, close horizontally
-+	const CCharacterCore *pTarget = nullptr;
-+	float BestScore = 1e9f;
++	// Distance between two tee centers when one stands on the other's head.
++	// Tees start pushing each other apart at PhysicalSize * 1.25.
++	const float Reach = CCharacterCore::PhysicalSize() * 1.25f;
++
++	// 1. Pick targets: nearest tee above us (we go UNDER it)
++	//    and nearest tee at our level or below (we hop ONTO its head)
++	const CCharacterCore *pAbove = nullptr;
++	const CCharacterCore *pBelow = nullptr;
++	float BestAbove = 1e9f;
++	float BestBelow = 1e9f;
 +	for(int i = 0; i < MAX_CLIENTS; i++)
 +	{
 +		if(i == Me || !GameClient()->m_Snap.m_aCharacters[i].m_Active)
@@ -75,51 +95,71 @@ index 0000000..070747f
 +
 +		const float Dy = My.m_Pos.y - T.m_Pos.y; // > 0: target is above us
 +		const float Dx = absolute(T.m_Pos.x - My.m_Pos.x);
-+		if(Dy < 10.0f || Dy > 600.0f || Dx > 400.0f)
++		if(Dx > 400.0f || absolute(Dy) > 600.0f)
 +			continue;
 +
-+		const float Score = Dx + Dy * 0.5f;
-+		if(Score < BestScore)
++		if(Dy >= 10.0f)
 +		{
-+			BestScore = Score;
-+			pTarget = &T;
++			const float Score = Dx + Dy * 0.5f;
++			if(Score < BestAbove)
++			{
++				BestAbove = Score;
++				pAbove = &T;
++			}
++		}
++		else
++		{
++			const float Score = Dx + absolute(Dy) * 0.5f;
++			if(Score < BestBelow)
++			{
++				BestBelow = Score;
++				pBelow = &T;
++			}
 +		}
 +	}
-+	if(!pTarget)
-+		return;
 +
-+	// 2. Ticks until the target falls to "on top of our head" level
-+	const float Gravity = My.m_Tuning.m_Gravity;
-+	const float AirFriction = My.m_Tuning.m_AirFriction;
-+	const float HeadOffset = 56.0f; // vertical distance between tee centers when stacked
-+	const float Gap = My.m_Pos.y - pTarget->m_Pos.y - HeadOffset;
-+
-+	float t = 0.0f;
-+	if(Gap > 0.0f && Gravity > 0.0f)
++	if(pAbove)
 +	{
-+		const float Vy = pTarget->m_Vel.y;
-+		t = (-Vy + std::sqrt(Vy * Vy + 2.0f * Gravity * Gap)) / Gravity;
++		// ---- Mode A: stand under a falling tee ----
++		// 2. Ticks until the target falls onto our head
++		const float Gravity = My.m_Tuning.m_Gravity;
++		const float AirFriction = My.m_Tuning.m_AirFriction;
++		const float Gap = My.m_Pos.y - pAbove->m_Pos.y - Reach;
++
++		float t = 0.0f;
++		if(Gap > 0.0f && Gravity > 0.0f)
++		{
++			const float Vy = pAbove->m_Vel.y;
++			t = (-Vy + std::sqrt(Vy * Vy + 2.0f * Gravity * Gap)) / Gravity;
++		}
++		t = std::clamp(t, 1.0f, 60.0f);
++
++		// 3. Predicted X of the target (air friction applied every tick)
++		float TravelX = pAbove->m_Vel.x * t;
++		if(AirFriction > 0.0f && AirFriction < 1.0f)
++			TravelX = pAbove->m_Vel.x * (1.0f - std::pow(AirFriction, t)) / (1.0f - AirFriction);
++		const float PredX = pAbove->m_Pos.x + TravelX;
++
++		// 4. Velocity we need to be at PredX at time t, then steer
++		SteerX(pInput, std::clamp((PredX - My.m_Pos.x) / t, -10.0f, 10.0f), My.m_Vel.x);
 +	}
-+	t = std::clamp(t, 1.0f, 60.0f);
++	else if(pBelow)
++	{
++		// ---- Mode B: get onto the head of a tee next to / below us ----
++		const float Dx = pBelow->m_Pos.x - My.m_Pos.x;
 +
-+	// 3. Predicted X of the target (air friction applied every tick)
-+	float TravelX = pTarget->m_Vel.x * t;
-+	if(AirFriction > 0.0f && AirFriction < 1.0f)
-+		TravelX = pTarget->m_Vel.x * (1.0f - std::pow(AirFriction, t)) / (1.0f - AirFriction);
-+	const float PredX = pTarget->m_Pos.x + TravelX;
++		// run to its X and match its speed (so we can ride along on its head)
++		SteerX(pInput, std::clamp(std::clamp(Dx * 0.2f, -10.0f, 10.0f) + pBelow->m_Vel.x, -10.0f, 10.0f), My.m_Vel.x);
 +
-+	// 4. Velocity we need to be at PredX at time t
-+	const float WantedVel = std::clamp((PredX - My.m_Pos.x) / t, -10.0f, 10.0f);
-+
-+	// 5. Steer toward the wanted velocity
-+	const float Err = WantedVel - My.m_Vel.x;
-+	const float Deadzone = 0.8f;
-+	if(Err > Deadzone)
-+		pInput->m_Direction = 1;
-+	else if(Err < -Deadzone)
-+		pInput->m_Direction = -1;
-+	else
-+		pInput->m_Direction = 0;
++		// Jump while we are lower than "standing on the head" level and close enough
++		const float StandY = pBelow->m_Pos.y - Reach;
++		const bool NeedLift = My.m_Pos.y > StandY + 8.0f;
++		if(NeedLift && absolute(Dx) < 90.0f && My.m_Vel.y > -2.0f)
++		{
++			// a jump only fires on a fresh press, so release the key in between
++			pInput->m_Jump = (My.m_Jumped & 1) ? 0 : 1;
++		}
++	}
 +}
 diff --git a/src/game/client/components/underhead.h b/src/game/client/components/underhead.h
 new file mode 100644
