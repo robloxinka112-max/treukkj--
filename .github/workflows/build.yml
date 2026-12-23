@@ -30,7 +30,9 @@ jobs:
     - name: Build
       shell: bash
       run: |
-        cmake -S . -B build -A x64 -DTOOLS=OFF -DDOWNLOAD_GTEST=OFF -DVULKAN=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=.
+        # the newest Rust needs this Windows library, the project does not link it yet
+        echo 'link_libraries(synchronization.lib)' > sync.cmake
+        cmake -S . -B build -A x64 -DTOOLS=OFF -DDOWNLOAD_GTEST=OFF -DVULKAN=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=. -DCMAKE_PROJECT_INCLUDE="$(pwd -W)/sync.cmake"
         cmake --build build --config Release --target everything
         cmake --build build --config Release --target package_default
 
